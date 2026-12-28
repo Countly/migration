@@ -147,7 +147,8 @@ export async function runLedgerEngine(config: Config, logger: Logger): Promise<v
     if (orchestrator.getStatus() === 'running') return { started: false, reason: 'main migration is running — pause or wait for completion first' };
     dryState.status = 'running'; dryState.error = null;
 
-    const dryConfig: Config = { ...config, ledger: { ...config.ledger, dryRun: true } };
+    // LEDGER_START_PAUSED holds the real run only: this request is the start of the dry run, and nothing else opens its gate.
+    const dryConfig: Config = { ...config, ledger: { ...config.ledger, dryRun: true, startPaused: false } };
     const dryReader = new MongoReader(
       {
         uri: config.source.uri, database: config.source.db,

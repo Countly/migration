@@ -30,7 +30,9 @@ once, for minutes, at cutover — never for the migration.
      choice — RF≥2 recommended for large instances; if RF=1, record the
      accepted risk (one broker disk loss forfeits the replay guarantee).
    - Bulk pre-copy the stateful set: apps & app keys, `app_users`, event
-     definitions, dashboard users, plugin configs, aggregated data.
+     definitions, dashboard users, plugin configs, aggregated data. Set the
+     old password secret on the new stack and restart it after the copy
+     ([Copying the stateful set](#copying-the-stateful-set)).
 
 2. **Index** — start `{cd:1,_id:1}` builds on all `drill_events*` collections
    now (background, throttled, secondaries where possible). ~1–3 days for
@@ -47,6 +49,9 @@ once, for minutes, at cutover — never for the migration.
    new ingestion writes current-period docs) → enable ingestion on the new
    stack. `app_users` must be complete first or new ingestion mints colliding
    uids. SDK offline queues absorb the window (minutes with pre-copy+delta).
+   Wait 30 seconds after the stop before you copy, and never restore a second
+   full copy over the first one
+   ([Copying the stateful set](#copying-the-stateful-set)).
    The old MongoDB is now FROZEN — which is what makes everything after this
    safe to redo.
 
@@ -58,6 +63,50 @@ once, for minutes, at cutover — never for the migration.
 
 6. **Finish** — all chunks done → Final check green → sign-off →
    revert Kafka retention → decommission old cluster.
+   Drill keeps the total of a breakdown for two hours
+   (`drill_snapshots_cache_time`): one that somebody opened before its raw
+   events were migrated can stay empty that long. Another period shows the
+   migrated numbers at once.
+
+## Copying the stateful set
+
+For scenarios 1–3 on Docker Compose, with data small enough to dump and restore
+inside the ingestion pause. Verified with 25.03.62 → 27.0.5.
+
+1. **Keep the old password secret.** Dashboard passwords are hashed together
+   with it, and a new installation generates another one: after the copy nobody
+   can sign in ("Invalid username or password"). Set
+   `COUNTLY_CONFIG__PASSWORDSECRET` in the new stack's `.env` to the old
+   `passwordSecret` from `frontend/express/config.js` (empty by default) before
+   the new stack starts on the copied data. The generated `.env` holds the key
+   twice: change the last line, it wins over the empty one above.
+2. **At cutover, wait 30 seconds** between the ingestion stop and the copy. The
+   old server writes aggregated data in batches (`batch_period`, 10 seconds by
+   default), so an immediate copy misses the last ones.
+3. **Copy into an empty `countly` database, every time.** Run as root in the
+   bundle's directory on the new host, for the pre-copy and again at cutover:
+
+   ```bash
+   OLD=mongodb://old-mongodb.example.com:27017
+   docker exec countly-mongodb rm -rf /tmp/dump
+   docker exec countly-mongodb mongodump --uri "$OLD" --db countly --out /tmp/dump
+   docker exec countly-mongodb mongodump --uri "$OLD" --db countly_drill \
+     --excludeCollectionsWithPrefix=drill_events --excludeCollectionsWithPrefix=mig_ --out /tmp/dump
+   docker stop -t 20 $(docker ps -q --filter name=countly-countly-)
+   docker exec countly-mongodb mongosh --quiet countly --eval 'db.dropDatabase()'
+   docker exec countly-mongodb mongorestore --drop /tmp/dump
+   make up
+   ```
+
+   The start upgrades the copied data, because the copy replaces the new
+   stack's version mark. `mongorestore --drop` alone is not enough for the
+   second copy. It keeps `countly_init_scripts`, the record of the upgrade
+   scripts that already ran, so the new stack skips them, still reports the
+   current version, and serves data in the old format (page views were missing)
+   without any error.
+
+   Copy like this only before ingestion starts on the new stack: the drop also
+   deletes everything the new stack has written to `countly` since.
 
 ## Choose your scenario first
 

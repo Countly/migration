@@ -9,10 +9,15 @@
  *  - the explicit no-mirror ack (allow-unbounded) releases the hold and the
  *    run proceeds unbounded — including on a re-run over already-migrated
  *    data (idempotent redo across runs)
+ *  - with LEDGER_START_PAUSED, the dashboard's dry run finishes while the run
+ *    itself still waits for Start
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pino from 'pino';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
 import { MongoClient } from 'mongodb';
 import { createClient, type ClickHouseClient } from '@clickhouse/client';
 
@@ -71,6 +76,15 @@ describe('unbounded-with-live-target startup guard', () => {
       config, logger, mongoReader, ledger, dlq: dlqStore, staging,
       retryPolicy: new RetryPolicy({ maxRetries: 3, baseDelayMs: 100, maxDelayMs: 500 }), hashResolver,
     });
+  };
+
+  /** Asks the system for a free TCP port. */
+  const freePort = async (): Promise<number> => {
+    const probe = createServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const { port } = probe.address() as AddressInfo;
+    probe.close();
+    return port;
   };
 
   const waitFor = async (cond: () => boolean, ms: number): Promise<void> => {
@@ -189,4 +203,40 @@ describe('unbounded-with-live-target startup guard', () => {
     // a completed decision never re-arms: a third fresh-looking pod for the
     // same run sails through (statusCounts > 0 short-circuits anyway)
   }, 180_000);
+
+  it('with LEDGER_START_PAUSED, the dry run from the dashboard finishes and the run still waits for Start', async () => {
+    const url = `http://127.0.0.1:${await freePort()}`;
+    const service = spawn(process.execPath, ['--experimental-strip-types', '--expose-gc', 'src/main.ts'], {
+      env: {
+        ...process.env,
+        SERVICE_NAME: 'guard-test', SERVICE_HOST: '127.0.0.1', SERVICE_PORT: new URL(url).port,
+        MONGO_URI, MONGO_DB: DB, MONGO_COUNTLY_DB: `${DB}_countly`, MANIFEST_DB: DB,
+        CLICKHOUSE_URL: CH_URL, CLICKHOUSE_PASSWORD: CH_PASSWORD, CLICKHOUSE_DB: DB,
+        LEDGER_RUN_ID: 'guard-3', LEDGER_START_PAUSED: 'true', POD_ID: 'guard-pod-3',
+      },
+      stdio: 'ignore',
+    });
+    const get = async (path: string): Promise<Record<string, unknown> | null> =>
+      fetch(url + path).then((r) => r.json() as Promise<Record<string, unknown>>).catch(() => null);
+    const poll = async (cond: () => Promise<boolean>, ms: number): Promise<void> => {
+      const until = Date.now() + ms;
+      while (!(await cond()) && Date.now() < until) await sleep(300);
+    };
+    try {
+      await poll(async () => (await get('/stats'))?.pauseReason === 'not-started', 20_000);
+      const rowsBefore = await chCount('1 = 1');
+
+      await fetch(`${url}/control/dry-run`, { method: 'POST' });
+      await poll(async () => (await get('/api/dryrun'))?.status !== 'running', 20_000);
+
+      expect((await get('/api/dryrun'))?.status).toBe('completed');
+      const stats = await get('/stats');
+      expect(stats?.status).toBe('paused');
+      expect(stats?.pauseReason).toBe('not-started');
+      expect(await chCount('1 = 1')).toBe(rowsBefore);
+    } finally {
+      service.kill('SIGTERM');
+      if (service.exitCode === null) await once(service, 'exit');
+    }
+  }, 90_000);
 });
