@@ -401,6 +401,8 @@ const PAGE = `<!doctype html>
       <label class="step"><input type="checkbox" data-step="p1-stack"> New stack deployed next to the old one (this service can reach both MongoDB and ClickHouse — see Preflight above)</label>
       <label class="step"><input type="checkbox" data-step="p1-kafka"> Kafka <code>drill-events</code> retention set to cover the migration window (14 days default); replication factor decided and recorded</label>
       <label class="step"><input type="checkbox" data-step="p1-copy"> Stateful data pre-copied: apps &amp; app keys, app_users, event definitions, dashboard users, plugin configs, aggregated data</label>
+      <label class="step"><input type="checkbox" data-step="p1-secret"> <span>New stack has the old <code>passwordSecret</code> (<code>COUNTLY_CONFIG__PASSWORDSECRET</code>) — with another value nobody can sign in after the copy</span></label>
+      <label class="step"><input type="checkbox" data-step="p1-restart"> New stack restarted after the copy — it upgrades the copied data when it starts</label>
     </div>
   </details>
 
@@ -424,8 +426,9 @@ const PAGE = `<!doctype html>
   <details class="phase" id="phase-4"><summary><span class="num">4</span> Cutover <span class="ph-status" id="ph4-s">manual</span></summary>
     <div class="body">
       <p>The only ingestion pause in the whole flow — minutes, absorbed by SDK offline queues.</p>
-      <label class="step"><input type="checkbox" data-step="p4-stop"> Old ingestion stopped</label>
+      <label class="step"><input type="checkbox" data-step="p4-stop"> Old ingestion stopped, then 30 seconds waited — the old server writes aggregated data in batches</label>
       <label class="step"><input type="checkbox" data-step="p4-delta"> Stateful delta synced (changed app_users via last-seen; aggregated data BEFORE new ingestion writes current-period docs)</label>
+      <label class="step"><input type="checkbox" data-step="p4-empty"> <span>A second full copy went into an emptied <code>countly</code> database — otherwise the new stack skips its upgrade (<code>docs/RUNBOOK.md</code>)</span></label>
       <label class="step"><input type="checkbox" data-step="p4-start"> New ingestion enabled — old MongoDB is now frozen (this is what makes every later step safe to redo)</label>
     </div>
   </details>
@@ -796,12 +799,13 @@ async function allowUnbounded(btn) {
     setTimeout(function () { armed.delete(btn); btn.textContent = btn.dataset.label; btn.classList.remove('armed'); }, 8000);
     return;
   }
-  armed.delete(btn); btn.disabled = true;
+  armed.delete(btn); btn.textContent = btn.dataset.label; btn.classList.remove('armed'); btn.disabled = true;
   try {
     var res = await fetch('/control/allow-unbounded', { method: 'POST' });
     var out = await res.json();
     toast(out.allowed ? '\u2705 no-mirror declared \u2014 held pods release within seconds' : '\u274c ' + (out.reason || res.status));
   } catch (e) { toast('\u274c ' + e.message); }
+  btn.disabled = false;
 }
 
 function ddWindow() {
@@ -1074,7 +1078,8 @@ async function tick() {
     if (isPaused) {
       hint.style.display = '';
       if (stats.pauseReason === 'boundary-unset') {
-        hint.innerHTML = '\u26a0 HELD BY THE BOUNDARY GUARD \u2014 the target ClickHouse is already receiving live data and no cd bound is set. '
+        // Not written again while it is shown: a new button forgets the first of its two clicks.
+        if (!hint.querySelector('button')) hint.innerHTML = '\u26a0 HELD BY THE BOUNDARY GUARD \u2014 the target ClickHouse is already receiving live data and no cd bound is set. '
           + 'If a mirror re-ingests the same requests on both sides, running unbounded WILL duplicate the overlap window. '
           + 'Either apply a bound (Tee boundary card below), or \u2014 if NOTHING mirrors traffic between the stacks \u2014 '
           + '<button class="btn" style="margin-left:6px" onclick="allowUnbounded(this)">Proceed unbounded</button>';
